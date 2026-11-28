@@ -48,7 +48,7 @@ connect (Host) -> connect (Host, infinity).
 
 -spec connect (host(), timeout()) -> {ok, connection()} | {error, reason()}. % IO
 %@doc Create connection to given MongoDB server or return reason for connection failure. Timeout is used for initial connection and every call.
-connect (Host, TimeoutMS) -> try mvar:create (fun () -> tcp_connect (host_port (Host), TimeoutMS) end, fun gen_tcp:close/1)
+connect (Host, TimeoutMS) -> try mvar:create (fun () -> tcp_connect (host_port (Host), TimeoutMS) end, fun tcp_close/1)
 	of VSocket -> {ok, {connection, host_port (Host), VSocket, false, TimeoutMS}}
 	catch Reason -> {error, Reason} end.
 
@@ -88,7 +88,7 @@ is_closed ({connection, _, VSocket, SslSocket, _}) ->
 
 -spec call (dbconnection(), [mongo_protocol:notice()], mongo_protocol:request()) -> mongo_protocol:reply(). % IO throws failure()
 %@doc Synchronous send and reply. Notices are sent right before request in single block. Exclusive access to connection during entire call.
-call ({Db, Conn = {connection, _Host, VSocket, SslSocket, TimeoutMS}}, Notices, Request) ->
+call ({Db, Conn = {connection, Host, VSocket, SslSocket, TimeoutMS}}, Notices, Request) ->
 	{MessagesBin, RequestId} = messages_binary (Db, Notices ++ [Request]),
 	Call = fun (Socket) ->
 		tcp_send (Socket, MessagesBin),
@@ -101,12 +101,12 @@ call ({Db, Conn = {connection, _Host, VSocket, SslSocket, TimeoutMS}}, Notices, 
 
 	case VSocket =/= false of
 		true ->
-			try mvar:with (VSocket, Call) of
+			try with_socket (VSocket, Host, TimeoutMS, Call) of
 				ReplyBin ->
 					{RequestId, Reply, <<>>} = mongo_protocol:get_reply (ReplyBin),
 					Reply  % ^ ResponseTo must match RequestId
 			catch
-				throw: Reason -> close (Conn), throw ({connection_failure, Conn, Reason});
+				throw: Reason -> throw ({connection_failure, Conn, Reason});
 				exit: {noproc, _} -> throw ({connection_failure, Conn, closed}) end;
 		_ ->
 			try mvar:with (SslSocket, SslCall) of
@@ -120,16 +120,16 @@ call ({Db, Conn = {connection, _Host, VSocket, SslSocket, TimeoutMS}}, Notices, 
 
 -spec send (dbconnection(), [mongo_protocol:notice()]) -> ok. % IO throws failure()
 %@doc Asynchronous send (no reply). Don't know if send succeeded. Exclusive access to the connection during send.
-send ({Db, Conn = {connection, _Host, VSocket, SslSocket, _}}, Notices) ->
+send ({Db, Conn = {connection, Host, VSocket, SslSocket, TimeoutMS}}, Notices) ->
 	{NoticesBin, _} = messages_binary (Db, Notices),
 	Send = fun (Socket) -> tcp_send (Socket, NoticesBin) end,
 	SslSend = fun(Socket) -> tcp_ssl_send(Socket, NoticesBin) end,
 
 	case VSocket =/= false of
 		true ->
-			try mvar:with (VSocket, Send)
+			try with_socket (VSocket, Host, TimeoutMS, Send)
 			catch
-				throw: Reason -> close (Conn), throw ({connection_failure, Conn, Reason});
+				throw: Reason -> throw ({connection_failure, Conn, Reason});
 				exit: {noproc, _} -> throw ({connection_failure, Conn, closed}) end;
 		_ ->
 			try mvar:with (SslSocket, SslSend)
@@ -148,6 +148,35 @@ messages_binary (Db, Messages) ->
 	lists:foldl (Build, {<<>>, 0}, Messages).
 
 % Util %
+
+-spec with_socket (mvar:mvar (gen_tcp:socket() | closed), host(), timeout(), fun ((gen_tcp:socket()) -> A)) -> A. % IO throws reason()
+%@doc Run Act with exclusive access to the connection's socket. A socket that failed earlier, was closed by
+% the server while idle, or holds unexpected unread bytes is replaced by a fresh one first. When Act fails
+% the socket is closed and the failure thrown to the caller (the request is never retried); the next
+% request on this connection opens a new socket.
+with_socket (VSocket, Host, TimeoutMS, Act) ->
+	case mvar:modify (VSocket, fun (Socket) -> socket_act (Socket, Host, TimeoutMS, Act) end) of
+		{ok, Result} -> Result;
+		{error, Reason} -> throw (Reason) end.
+
+socket_act (closed, Host, TimeoutMS, Act) ->
+	try tcp_connect (Host, TimeoutMS) of
+		Socket -> run_act (Socket, Act)
+	catch throw: Reason -> {closed, {error, Reason}} end;
+socket_act (Socket, Host, TimeoutMS, Act) ->
+	case gen_tcp:recv (Socket, 0, 0) of
+		{error, timeout} -> run_act (Socket, Act);  % idle and open: the normal case
+		_ClosedOrStray ->  % peer closed it, or bytes nobody asked for: never reuse
+			tcp_close (Socket),
+			socket_act (closed, Host, TimeoutMS, Act) end.
+
+run_act (Socket, Act) ->
+	try Act (Socket) of
+		Result -> {Socket, {ok, Result}}
+	catch throw: Reason -> tcp_close (Socket), {closed, {error, Reason}} end.
+
+tcp_close (closed) -> ok;
+tcp_close (Socket) -> gen_tcp:close (Socket).
 
 tcp_connect ({Hostname, Port}, TimeoutMS) ->
 	case gen_tcp:connect (Hostname, Port, [binary, {reuseaddr, true}, {active, false}, {packet, 0}], TimeoutMS) of
