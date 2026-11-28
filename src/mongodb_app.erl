@@ -29,8 +29,10 @@ init ([]) ->
 %% API functions
 
 -spec next_requestid () -> mongo_protocol:requestid(). % IO
-%@doc Fresh request id
-next_requestid() -> ets:update_counter (?MODULE, requestid_counter, 1).
+%@doc Fresh request id. The wire format carries it as a signed 32-bit integer and the reply's
+% responseTo is matched against it, so the counter wraps from 16#7fffffff back to 1; an unbounded
+% counter makes every request fail with a badmatch once 2^31 messages have been sent.
+next_requestid() -> ets:update_counter (?MODULE, requestid_counter, {2, 1, 16#7fffffff, 1}).
 
 -spec gen_objectid () -> bson:objectid(). % IO
 %@doc Fresh object id
