@@ -35,10 +35,26 @@ close (Cursor) -> mvar:terminate (Cursor).
 is_closed (Cursor) -> mvar:is_terminated (Cursor).
 
 -spec rest (cursor()) -> [bson:document()]. % IO throws expired() & mongo_connect:failure()
-%@doc Return remaining documents in query result
-rest (Cursor) -> case next (Cursor) of
-	{} -> [];
-	{Doc} -> [Doc | rest (Cursor)] end.
+%@doc Return remaining documents in query result. Drains the cursor inside one call to the cursor
+% process (fetching further batches there) instead of one call and one copied message per document.
+rest (Cursor) ->
+	Rest = fun ({Env, Batch}) ->
+		{Batch1, Docs} = xrest (Env, Batch, []),
+		{{Env, Batch1}, Docs} end,
+	try mvar:modify (Cursor, Rest)
+		of Docs -> close (Cursor), Docs
+		catch expired -> close (Cursor), throw ({cursor_expired, Cursor}) end.
+
+-spec xrest (env(), batch(), [bson:document()]) -> {batch(), [bson:document()]}. % IO throws expired & mongo_connect:failure()
+%@doc Collect the current batch and every further batch until the server reports the cursor exhausted (id 0)
+xrest (Env = {DbConn, Coll, BatchSize}, {CursorId, Docs}, Acc) ->
+	Acc1 = lists:reverse (Docs, Acc),
+	case CursorId of
+		0 -> {{0, []}, lists:reverse (Acc1)};
+		_ ->
+			Getmore = #getmore {collection = Coll, batchsize = BatchSize, cursorid = CursorId},
+			Reply = mongo_connect:call (DbConn, [], Getmore),
+			xrest (Env, batch_reply (Reply), Acc1) end.
 
 -spec next (cursor()) -> maybe (bson:document()). % IO throws expired() & mongo_connect:failure()
 %@doc Return next document in query result or nothing if finished.
