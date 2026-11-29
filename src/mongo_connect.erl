@@ -190,7 +190,7 @@ tcp_close (closed) -> ok;
 tcp_close (Socket) -> gen_tcp:close (Socket).
 
 tcp_connect ({Hostname, Port}, TimeoutMS) ->
-	case gen_tcp:connect (Hostname, Port, [binary, {reuseaddr, true}, {active, false}, {packet, 0}], TimeoutMS) of
+	case gen_tcp:connect (Hostname, Port, [binary, {reuseaddr, true}, {active, false}, {packet, 0}, {nodelay, true}], TimeoutMS) of
 		{ok, Socket} -> Socket;
 		{error, Reason} -> throw (Reason)
 	end.
