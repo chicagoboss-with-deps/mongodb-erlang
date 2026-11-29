@@ -103,3 +103,9 @@ server_gone_test() ->
 	?assertMatch({connection_failure, _, econnrefused}, catch ask(Conn)),
 	mongo_connect:close(Conn),
 	cleanup().
+
+%% A reopen waits at most 5 s for its connect, whatever the connection's (receive) timeout.
+reconnect_timeout_is_capped_test() ->
+	?assertEqual(5000, mongo_connect:reconnect_timeout(300000)),
+	?assertEqual(5000, mongo_connect:reconnect_timeout(infinity)),
+	?assertEqual(1000, mongo_connect:reconnect_timeout(1000)).

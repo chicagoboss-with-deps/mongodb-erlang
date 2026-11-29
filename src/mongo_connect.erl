@@ -6,7 +6,12 @@
 -export ([host_port/1, read_host/1, show_host/1]).
 -export ([connect/1, connect/2, ssl_connect/2, ssl_connect/3, conn_host/1, close/1, is_closed/1]).
 
+-define (RECONNECT_TIMEOUT_MS, 5000).
+
 -export ([call/3, send/2]). % for mongo_query and mongo_cursor
+-ifdef (TEST).
+-export ([reconnect_timeout/1]).
+-endif.
 
 -include_lib ("bson/include/bson_binary.hrl").
 
@@ -160,7 +165,7 @@ with_socket (VSocket, Host, TimeoutMS, Act) ->
 		{error, Reason} -> throw (Reason) end.
 
 socket_act (closed, Host, TimeoutMS, Act) ->
-	try tcp_connect (Host, TimeoutMS) of
+	try tcp_connect (Host, reconnect_timeout (TimeoutMS)) of
 		Socket -> run_act (Socket, Act)
 	catch throw: Reason -> {closed, {error, Reason}} end;
 socket_act (Socket, Host, TimeoutMS, Act) ->
@@ -169,6 +174,12 @@ socket_act (Socket, Host, TimeoutMS, Act) ->
 		_ClosedOrStray ->  % peer closed it, or bytes nobody asked for: never reuse
 			tcp_close (Socket),
 			socket_act (closed, Host, TimeoutMS, Act) end.
+
+%@doc The connect timeout when a request reopens the socket. The connection's own timeout also bounds every
+% receive and is long (boss_db passes 300 s); while the server's address does not answer at all (a stopped
+% container, a host that is down), every request would wait that long for its connect. Cap it.
+reconnect_timeout (infinity) -> ?RECONNECT_TIMEOUT_MS;
+reconnect_timeout (TimeoutMS) -> erlang:min (TimeoutMS, ?RECONNECT_TIMEOUT_MS).
 
 run_act (Socket, Act) ->
 	try Act (Socket) of
